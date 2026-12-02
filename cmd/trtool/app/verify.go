@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/peterbourgon/ff/v3/ffcli"
@@ -18,7 +19,7 @@ func Verify() *ffcli.Command {
 	var (
 		flagset = flag.NewFlagSet("trtool verify", flag.ExitOnError)
 		root    = flagset.String("f", "", "Trusted root to verify")
-		verbose = flagset.Bool("v", false, "verbose mode")
+		verbose = flagset.Bool("v", false, "verbose diagnostics on verification failure")
 	)
 
 	return &ffcli.Command{
@@ -66,6 +67,7 @@ func VerifyCmd(b []byte, verbose bool) error {
 func VerifyCertChains(cas []*v1.CertificateAuthority, verbose bool) bool {
 	var valid = true
 	var prev *v1.CertificateAuthority
+	var warnings strings.Builder
 
 	for _, ca := range cas {
 		if ok := VerifyCertChain(ca, verbose); !ok {
@@ -75,7 +77,7 @@ func VerifyCertChains(cas []*v1.CertificateAuthority, verbose bool) bool {
 		// newest (active)
 		if prev != nil {
 			if ca.ValidFor.Start.AsTime().Before(prev.ValidFor.Start.AsTime()) {
-				fmt.Printf("WARING: %s [%s] should be listed after %s [%s]\n",
+				fmt.Fprintf(&warnings, "WARING: %s [%s] should be listed after %s [%s]\n",
 					ca.Uri,
 					ca.ValidFor.Start.AsTime().Format(time.RFC3339),
 					prev.Uri,
@@ -86,12 +88,21 @@ func VerifyCertChains(cas []*v1.CertificateAuthority, verbose bool) bool {
 		prev = ca
 	}
 
+	if !valid {
+		fmt.Print(warnings.String())
+	}
+
 	return valid
 }
 
 func VerifyCertChain(ca *v1.CertificateAuthority, verbose bool) bool {
 	var parsed []*x509.Certificate
 	var valid = true
+
+	if ca == nil || ca.CertChain == nil || len(ca.CertChain.Certificates) == 0 {
+		fmt.Println("Error verifying certificate chain: no certificates provided")
+		return false
+	}
 
 	if verbose {
 		fmt.Printf("Verifying OU='%s' CN='%s' of length %d\n",
@@ -103,9 +114,14 @@ func VerifyCertChain(ca *v1.CertificateAuthority, verbose bool) bool {
 
 	var child *x509.Certificate
 	for i, cert := range ca.CertChain.Certificates {
+		if cert == nil {
+			fmt.Printf("Error parsing certificate at position %d: missing certificate\n", i)
+			return false
+		}
 		c, err := x509.ParseCertificate(cert.RawBytes)
 		if err != nil {
-			panic(err)
+			fmt.Printf("Error parsing certificate at position %d: %v\n", i, err)
+			return false
 		}
 
 		// Verify that the CA's start time is equal to or later than
@@ -140,9 +156,11 @@ func VerifyCertChain(ca *v1.CertificateAuthority, verbose bool) bool {
 				c.MaxPathLen,
 				i,
 			)
-			fmt.Printf("    issuer OU='%s' CN='%s'\n",
+			fmt.Printf("    issuer OU='%s' CN='%s' NBF='%s' NAF='%s'\n",
 				c.Issuer.Organization[0],
 				c.Issuer.CommonName,
+				c.NotBefore.Format(time.RFC3339),
+				c.NotAfter.Format(time.RFC3339),
 			)
 		}
 
@@ -151,6 +169,10 @@ func VerifyCertChain(ca *v1.CertificateAuthority, verbose bool) bool {
 			// The order is leaf, intermediate(*), root
 			// So when verifying a cert, make sure that the
 			// previous certificate was signed by the current one.
+			if err := child.CheckSignatureFrom(c); err != nil {
+				fmt.Printf("Error verifying certificate signature at position %d: %v\n", i-1, err)
+				valid = false
+			}
 			if child.Issuer.Organization[0] != c.Subject.Organization[0] {
 				fmt.Printf("Found issuer organization '%s', expected '%s'\n",
 					child.Issuer.Organization[0],
@@ -209,6 +231,23 @@ func VerifyCertChain(ca *v1.CertificateAuthority, verbose bool) bool {
 		)
 		valid = false
 	}
+	roots := x509.NewCertPool()
+	roots.AddCert(root)
+	intermediates := x509.NewCertPool()
+	for i := 1; i < len(parsed)-1; i++ {
+		intermediates.AddCert(parsed[i])
+	}
+	if _, err := parsed[0].Verify(x509.VerifyOptions{
+		Roots:         roots,
+		Intermediates: intermediates,
+		CurrentTime:   parsed[0].NotBefore,
+		// Chains in a trusted root are not necessarily for TLS servers.
+		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
+	}); err != nil {
+		fmt.Printf("Error verifying certificate chain: %v\n", err)
+		valid = false
+	}
+
 	if verbose {
 		fmt.Printf("------------------------------------------------------------------------\n")
 	}
